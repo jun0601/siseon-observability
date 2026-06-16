@@ -27,6 +27,7 @@
 | 17 | ai ServiceMonitor 부활 시 중복/유실 | servicemonitor.tf 재작성 (api 유실 복구 + ai 중복 정리) |
 | 18 | generate가 ai 호출 안 함 (폴백) | api `AI_SERVICE_URL`·ai `DATABASE_URL` env 주입 + 집계 테이블 시드 |
 | 19 | api 메트릭 패널 전체 No data | `/actuator/prometheus` 401 → api env `STOCKOPS_ACTUATOR_PROMETHEUS_PUBLIC=true` 추가 |
+| 20 | 클러스터 재생성 후 kubectl `no such host` | `aws eks update-kubeconfig`로 로컬 kubeconfig 갱신 |
 
 ---
 
@@ -332,3 +333,18 @@ env {
 > Spring Boot relaxed binding으로 `stockops.actuator.prometheus-public` 프로퍼티가 env `STOCKOPS_ACTUATOR_PROMETHEUS_PUBLIC`에 매핑된다. apply 후 파드 재시작 → Prometheus 타겟 `up` → 부하 주면 api 6패널 채워짐.
 
 **교훈**: 대시보드가 비었을 때 "트래픽 없음"으로 단정하지 말 것. Prometheus 타겟 `health`/`lastError`를 먼저 봐야 한다 — 수집이 끊긴(401/down) 상태면 부하를 줘도 메모리에만 쌓이고 대시보드엔 안 뜬다. 진단(타겟 상태) → 처방(부하 vs 설정 수정) 순서가 핵심.
+---
+
+## #20. 클러스터 재생성 후 kubectl이 `no such host`로 전부 실패
+
+**문제**: 인프라가 재배포(재생성)된 뒤 `terraform apply`는 정상 성공하는데, 정작 `kubectl get ...`은 전부 실패. 에러는 `dial tcp: lookup <hash>.gr7.ap-northeast-2.eks.amazonaws.com: no such host`.
+
+**원인**: EKS 클러스터가 재생성되면서 **API 서버 엔드포인트(호스트명)가 새 값으로 바뀜**. Terraform은 `data source`로 매번 최신 엔드포인트를 받아오므로 배포는 정상이지만, **로컬 kubeconfig(`~/.kube/config`)는 옛 엔드포인트를 그대로 캐시**하고 있어 kubectl이 사라진 호스트로 붙으려다 DNS 조회 실패. (Route53 zone id가 바뀐 것도 같은 맥락 — 인프라 재생성)
+
+**해결**: kubeconfig를 새 엔드포인트로 갱신.
+```bash
+aws eks update-kubeconfig --region ap-northeast-2 --name seoul-cluster --profile siseon
+```
+> 갱신 후 `kubectl get ns`로 연결 확인. 관측 리소스(ServiceMonitor/Fluent Bit/ADOT)는 클러스터 재생성과 무관하게 라벨·네임스페이스 기반으로 재배포되므로, kubeconfig만 갱신하면 그대로 동작한다.
+
+**교훈**: `terraform apply`는 됐는데 `kubectl`만 안 되면 → 클러스터 재생성으로 엔드포인트가 바뀐 것. `update-kubeconfig` 먼저 의심. (kubectl context 혼동과 함께 "terraform은 멀쩡한데 kubectl만 실패"하는 2대 함정.)
