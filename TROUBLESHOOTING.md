@@ -28,6 +28,7 @@
 | 18 | generate가 ai 호출 안 함 (폴백) | api `AI_SERVICE_URL`·ai `DATABASE_URL` env 주입 + 집계 테이블 시드 |
 | 19 | api 메트릭 패널 전체 No data | `/actuator/prometheus` 401 → api env `STOCKOPS_ACTUATOR_PROMETHEUS_PUBLIC=true` 추가 |
 | 20 | 클러스터 재생성 후 kubectl `no such host` | `aws eks update-kubeconfig`로 로컬 kubeconfig 갱신 |
+| 21 | generate 경로 trace 끊김(빌드 회귀) → assistant 경로로 4노드 우회 | 계측된 AiForecastClient 타는 assistant 경로 + 구체적 수요예측 질문(캐시 미스 라이브 예측)으로 trace 확보 |
 
 ---
 
@@ -348,3 +349,29 @@ aws eks update-kubeconfig --region ap-northeast-2 --name seoul-cluster --profile
 > 갱신 후 `kubectl get ns`로 연결 확인. 관측 리소스(ServiceMonitor/Fluent Bit/ADOT)는 클러스터 재생성과 무관하게 라벨·네임스페이스 기반으로 재배포되므로, kubeconfig만 갱신하면 그대로 동작한다.
 
 **교훈**: `terraform apply`는 됐는데 `kubectl`만 안 되면 → 클러스터 재생성으로 엔드포인트가 바뀐 것. `update-kubeconfig` 먼저 의심. (kubectl context 혼동과 함께 "terraform은 멀쩡한데 kubectl만 실패"하는 2대 함정.)
+
+---
+
+## #21. generate 경로 trace 끊김(빌드 회귀) → assistant 경로로 4노드 우회
+
+**문제**: #15에서 `generate` 경로로 `클라이언트 → stockops → ai-module → Database` 4노드 분산 trace를 검증했었는데, 이후 api 빌드가 바뀌면서 **generate 경로의 trace가 다시 끊김**. 한 trace에 세그먼트가 220~244개씩 쌓이고(정상은 ~13개), ai 세그먼트의 부모가 전부 dangling(190~208개), trace_id가 요청마다 재사용되는 비정상 상태.
+
+**원인**: api가 ai를 호출할 때 **client span을 생성하지 않아**(원격 호출 subseg 없음) ai 세그먼트가 부모를 못 찾고 떠다님. 소스(api.zip)에는 fix가 다 들어가 있었음 — `AiForecastClient`(RestTemplateBuilder로 traceparent 전파), `ObservabilityConfig`(ObservedAspect 빈), `pom.xml`(micrometer-tracing-bridge-otel), `application.yml`(tracing.enabled=true, sampling 1.0). 그러나 **배포된 이미지에 이 fix가 반영되지 않음**(빌드 파이프라인 문제, 현수님 영역). api 빌드를 3번(91dd40c3→db7094d8→9e5a5a38) 바꿔도 동일하게 끊김.
+
+**해결**: generate(prophet 직접 호출) 대신 **`/api/v1/ai/bedrock/assistant` 경로로 우회**. 이 경로는 내부에서 ai 예측을 부를 때 **계측된 `AiForecastClient`(@Observed → `ai-forecast-predict` span + `http post`)** 를 타기 때문에 trace가 정상 연결됨. 결과: `클라이언트 → stockops → [http post] → stockops-ai-module → Database` 4노드, **dangling 0**.
+
+**★ forecast 툴 트리거 (assistant는 Bedrock 에이전트라 툴 호출이 비결정적)**:
+- 일반 질문("발주 추천해줘") → `tool:get-forecast-recommendation` = **DB 캐시 읽음** (ai-module 안 탐, 3노드)
+- 구체적 "카테고리/상품 + 미래기간 수요예측" → `tool:get-prophet-forecast` = **라이브 ai-module + DB SQL** (4노드!)
+- "모델 실행/계산해줘" → 가드레일 거절("재고관리 범위 밖")
+- 캐시 특성: 한 번 물은 카테고리/기간은 캐시 저장 → 다음엔 캐시 히트. **녹화 시 안 쓴 새 카테고리/기간**으로 질문해야 라이브 ai-module을 탄다.
+
+**녹화 동선**:
+1. 앱 챗 UI(app.siseon.live)에 안 쓴 카테고리 수요예측 질문(예: "라면 카테고리 상품들의 다음 달 수요 변화를 예측해서 발주 우선순위를 매겨줘") → ~40초
+2. X-Ray 콘솔(서울) → **Traces 목록** → 필터 `service("stockops-ai-module") AND duration >= 15`
+3. 개별 trace 클릭 → 4노드 연결 확인 → Waterfall에서 http post→ai-module→prophet→DB 펼침
+4. **★ Service Map(시간 범위)은 보지 말 것** — health/metrics probe 58개가 섞여 ai-module이 client 직속 root로 찍혀 끊겨 보임. 개별 trace는 정상.
+
+> 참고: assistant 한국어 body는 curl에서 UTF-8 깨짐(Invalid UTF-8 0xe7) → 프론트 챗 UI 또는 PowerShell `[Text.Encoding]::UTF8.GetBytes` 사용. product_id annotation이 없어 "대시보드 상품ID → X-Ray 필터" 시나리오는 불가(시간대/url/duration 필터로 대체).
+
+**교훈**: 같은 ai를 호출해도 **경로에 따라 HTTP 클라이언트 계측이 다르면**(raw client vs RestTemplateBuilder @Observed) 한쪽은 trace가 끊기고 한쪽은 이어진다. "X-Ray를 붙였다"가 아니라 "왜 어떤 경로는 추적되고 어떤 경로는 안 되는지"를 추적해 우회 경로를 찾는 것이 분산 추적 디버깅의 핵심. 소스가 맞아도 배포 이미지가 다를 수 있으니, 끊긴 trace는 **빌드 산출물 vs 소스** 불일치도 의심해야 한다.

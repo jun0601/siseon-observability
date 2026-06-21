@@ -339,6 +339,18 @@ Collector를 깐 뒤, 앱 파드(김진우 인프라 레포의 Deployment)에 OT
 
 > 검증을 위해 RDS에 상품 + `analytics.daily_demand_history` 수요 이력(15일치)을 적재하고 generate API를 호출했다. api↔ai 연동을 위해 api에 `STOCKOPS_AI_SERVICE_URL`, ai에 `DATABASE_URL` 환경변수 주입이 선행됐다. 초기엔 api가 ai로 보내는 바디 직렬화 이슈(`productId` camelCase ↔ FastAPI가 기대하는 `product_id` snake_case 불일치)로 ai가 422를 반환했으나, `AiForecastClient`의 요청 record에 `@JsonProperty("product_id")`를 명시해 해결(앱/현수님 영역). 수정 후 generate 호출 시 **api→ai `/predict`가 HTTP 200으로 성공하고, X-Ray Trace Map과 waterfall에 fault 없는 완전한 분산 trace가 기록되는 것을 검증 완료**했다.
 
+### ⚠️ generate 경로 회귀 → assistant 경로로 우회 (운영 노트)
+
+위 generate 경로 검증 이후 api 빌드가 바뀌면서 **generate 경로의 trace가 다시 끊겼다**(api가 ai 호출 시 client span 미생성 → ai 세그먼트 부모 dangling, 한 trace에 220~244 세그먼트). 소스(api.zip)에는 fix(`AiForecastClient`/`ObservabilityConfig`/`pom`/`application.yml`)가 다 있으나 **배포 이미지에 반영되지 않은** 빌드 산출물 불일치였고, 이는 앱/빌드 파이프라인(현수님) 영역이다.
+
+발표·녹화용으로는 **`/api/v1/ai/bedrock/assistant` 경로**로 우회했다. 이 경로는 내부에서 ai 예측을 부를 때 **계측된 `AiForecastClient`(@Observed → `ai-forecast-predict` span + http post)** 를 타기 때문에 `클라이언트 → stockops → ai-module → Database` 4노드가 dangling 없이 정상 연결된다.
+
+- assistant는 Bedrock 에이전트라 툴 호출이 비결정적 — **구체적 "카테고리/상품 + 미래기간 수요예측"** 질문이라야 `get-prophet-forecast` 툴이 **라이브 ai-module 예측**(4노드)을 호출한다. 일반 질문은 `get-forecast-recommendation`(DB 캐시 읽기, 3노드)으로 빠진다.
+- 캐시 특성상 한 번 물은 카테고리/기간은 캐시 히트가 되므로, 녹화 시엔 **안 쓴 새 카테고리/기간**으로 질문한다.
+- X-Ray 콘솔에서 **개별 trace**(`service("stockops-ai-module") AND duration >= 15`)로 봐야 4노드가 깔끔히 보인다. Service Map(시간 범위)은 health/metrics probe가 섞여 끊겨 보인다. (트러블슈팅 #21)
+
+> 핵심 인사이트: 같은 ai를 호출해도 **경로별 HTTP 클라이언트 계측 차이**(raw client vs RestTemplateBuilder @Observed)에 따라 trace 연결 여부가 갈린다. 분산 추적은 "붙였다"가 끝이 아니라, 끊긴 경로의 계측 차이를 추적해 원인을 규명하는 과정이 본질이다.
+
 ---
 
 ## 🔮 관측 항목 현황
@@ -348,7 +360,7 @@ Collector를 깐 뒤, 앱 파드(김진우 인프라 레포의 Deployment)에 OT
 | IoT 센서 | IoT Core → Firehose → S3 → Athena | S3 | Athena | ✅ 완료 |
 | 애플리케이션 로그 | stdout → Fluent Bit → CloudWatch Logs | CloudWatch | CloudWatch | ✅ 완료 |
 | 애플리케이션 메트릭 | api `/actuator/prometheus` · ai `/metrics` → ServiceMonitor → Prometheus | Prometheus | Prometheus | ✅ 완료 (api + ai) |
-| 분산 추적 | OTel SDK → ADOT Collector → X-Ray (api→ai 화살표 검증) | AWS X-Ray | X-Ray | ✅ 완료 |
+| 분산 추적 | OTel SDK → ADOT Collector → X-Ray (assistant 경로로 api→ai 4노드 검증) | AWS X-Ray | X-Ray | ✅ 완료 |
 | Bedrock 사용량 | Bedrock → CloudWatch(AWS/Bedrock) → Grafana | CloudWatch | CloudWatch | ⬜ Bedrock 활성화 후 |
 
 > 메트릭은 api(Spring actuator, `/actuator/prometheus`)와 ai(FastAPI, `/metrics` — prometheus-fastapi-instrumentator) **양쪽 모두** 수집한다. ai는 예측 요청 처리량·지연 p95(histogram)·모델 캐시 적중률·MAPE 같은 비즈니스 메트릭을 노출한다. (초기엔 ai에 `/metrics`가 없어 추적으로만 관측했으나, 앱 업데이트로 메트릭 엔드포인트가 추가되어 ServiceMonitor를 부활시켰다.) 분산 추적은 X-Ray SDK 대신 OpenTelemetry(OTel) 기반으로 구성했다 — X-Ray SDK가 유지보수 모드로 전환되는 추세이고, OTel Collector를 통해 백엔드(X-Ray/Tempo/Jaeger) 교체 유연성을 확보하기 위함. 계측(앱 SDK)은 현수님 영역, Collector 배포는 본 레포 영역으로 분리했다.
