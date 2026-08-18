@@ -1,7 +1,7 @@
 # 🔭 StockOps Observability
 
 > 애플리케이션 관측 데이터 파이프라인 (IoT 센서 + 애플리케이션 로그)
-> StockOps 냉동식품 유통 ERP의 센서 데이터와 앱 로그를 수집·쿼리 가능한 형태로 적재하는 IaC 레포
+> StockOps 냉동식품 유통 ERP의 센서 데이터와 앱 로그를 수집·쿼리 가능한 형태로 적재하는 IaC 레포 
 
 ---
 
